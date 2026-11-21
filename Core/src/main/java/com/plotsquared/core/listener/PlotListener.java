@@ -80,6 +80,10 @@ import java.util.concurrent.CompletableFuture;
 public class PlotListener {
 
     private static final MiniMessage MINI_MESSAGE = MiniMessage.miniMessage();
+    private static final String VOIDLIGHT_ENTER_ACTIONBAR =
+            "<bold><#AB55EC>V</#AB55EC><#A256E6>o</#A256E6><#9857E0>i</#9857E0><#8F58DB>d</#8F58DB>"
+                    + "<#8659D5>L</#8659D5><#7C5ACF>i</#7C5ACF><#735BC9>g</#735BC9><#695CC4>h</#695CC4>"
+                    + "<#605DBE>t</#605DBE></bold>  <dark_gray>» Besitzer: <owner></dark_gray>";
 
     private final HashMap<UUID, Interval> feedRunnable = new HashMap<>();
     private final HashMap<UUID, Interval> healRunnable = new HashMap<>();
@@ -340,7 +344,8 @@ public class PlotListener {
 
                             future.whenComplete((tagResolver, throwable) -> {
                                 if (Settings.Titles.TITLES_AS_ACTIONBAR) {
-                                    player.sendActionBar(header, tagResolver);
+                                    // VoidLight: branded action bar with owner name instead of plot id
+                                    player.sendActionBar(fromFlag ? header : StaticCaption.of(VOIDLIGHT_ENTER_ACTIONBAR), tagResolver);
                                 } else {
                                     player.sendTitle(header, subHeader, tagResolver);
                                 }
