@@ -131,7 +131,9 @@ public class SQLManager implements AbstractDB {
     // Private
     private Connection connection;
     private boolean supportsGetGeneratedKeys;
-    private boolean closed = false;
+    private volatile boolean closed = false;
+    private final Object batchLock = new Object();
+    private long lastValidCheck = 0L;
 
     /**
      * Constructor
@@ -220,20 +222,23 @@ public class SQLManager implements AbstractDB {
                         !globalTasks.isEmpty() || !playerTasks.isEmpty() || !plotTasks.isEmpty()
                                 || !clusterTasks.isEmpty();
                 if (hasTask) {
-                    if (SQLManager.this.mySQL && System.currentTimeMillis() - last > 550000
-                            || !isValid()) {
+                    long now = System.currentTimeMillis();
+                    boolean checkValid = now - SQLManager.this.lastValidCheck > 15000L;
+                    if (checkValid) {
+                        SQLManager.this.lastValidCheck = now;
+                    }
+                    if (SQLManager.this.mySQL && now - last > 550000
+                            || (checkValid && !isValid())) {
                         last = System.currentTimeMillis();
                         reconnect();
                     }
                     if (!sendBatch()) {
                         try {
-                            if (!getNotifyTasks().isEmpty()) {
-                                for (Runnable task : getNotifyTasks()) {
-                                    TaskManager.runTask(task);
-                                }
-                                getNotifyTasks().clear();
+                            Runnable notify;
+                            while ((notify = getNotifyTasks().poll()) != null) {
+                                TaskManager.runTask(notify);
                             }
-                            Thread.sleep(50);
+                            Thread.sleep(20);
                         } catch (InterruptedException e) {
                             e.printStackTrace();
                         }
@@ -275,20 +280,15 @@ public class SQLManager implements AbstractDB {
         }
     }
 
-    public synchronized Queue<Runnable> getGlobalTasks() {
+    public Queue<Runnable> getGlobalTasks() {
         return this.globalTasks;
     }
 
-    public synchronized Queue<Runnable> getNotifyTasks() {
+    public Queue<Runnable> getNotifyTasks() {
         return this.notifyTasks;
     }
 
-    public synchronized void addPlotTask(@NonNull Plot plot, UniqueStatement task) {
-        Queue<UniqueStatement> tasks = this.plotTasks.get(plot);
-        if (tasks == null) {
-            tasks = new ConcurrentLinkedQueue<>();
-            this.plotTasks.put(plot, tasks);
-        }
+    public void addPlotTask(@NonNull Plot plot, UniqueStatement task) {
         if (task == null) {
             task = new UniqueStatement(String.valueOf(plot.hashCode())) {
 
@@ -311,17 +311,20 @@ public class SQLManager implements AbstractDB {
 
             };
         }
-        tasks.add(task);
+        final UniqueStatement finalTask = task;
+        // VoidLight: atomic per-key insert, never blocks on a running DB batch
+        this.plotTasks.compute(plot, (k, q) -> {
+            if (q == null) {
+                q = new ConcurrentLinkedQueue<>();
+            }
+            q.add(finalTask);
+            return q;
+        });
     }
 
-    public synchronized void addPlayerTask(UUID uuid, UniqueStatement task) {
+    public void addPlayerTask(UUID uuid, UniqueStatement task) {
         if (uuid == null) {
             return;
-        }
-        Queue<UniqueStatement> tasks = this.playerTasks.get(uuid);
-        if (tasks == null) {
-            tasks = new ConcurrentLinkedQueue<>();
-            this.playerTasks.put(uuid, tasks);
         }
         if (task == null) {
             task = new UniqueStatement(String.valueOf(uuid.hashCode())) {
@@ -345,15 +348,18 @@ public class SQLManager implements AbstractDB {
 
             };
         }
-        tasks.add(task);
+        final UniqueStatement finalTask = task;
+        // VoidLight: atomic per-key insert, never blocks on a running DB batch
+        this.playerTasks.compute(uuid, (k, q) -> {
+            if (q == null) {
+                q = new ConcurrentLinkedQueue<>();
+            }
+            q.add(finalTask);
+            return q;
+        });
     }
 
-    public synchronized void addClusterTask(PlotCluster cluster, UniqueStatement task) {
-        Queue<UniqueStatement> tasks = this.clusterTasks.get(cluster);
-        if (tasks == null) {
-            tasks = new ConcurrentLinkedQueue<>();
-            this.clusterTasks.put(cluster, tasks);
-        }
+    public void addClusterTask(PlotCluster cluster, UniqueStatement task) {
         if (task == null) {
             task = new UniqueStatement(String.valueOf(cluster.hashCode())) {
 
@@ -376,20 +382,34 @@ public class SQLManager implements AbstractDB {
 
             };
         }
-        tasks.add(task);
+        final UniqueStatement finalTask = task;
+        // VoidLight: atomic per-key insert, never blocks on a running DB batch
+        this.clusterTasks.compute(cluster, (k, q) -> {
+            if (q == null) {
+                q = new ConcurrentLinkedQueue<>();
+            }
+            q.add(finalTask);
+            return q;
+        });
     }
 
-    public synchronized void addGlobalTask(Runnable task) {
+    public void addGlobalTask(Runnable task) {
         getGlobalTasks().add(task);
     }
 
-    public synchronized void addNotifyTask(Runnable task) {
+    public void addNotifyTask(Runnable task) {
         if (task != null) {
             getNotifyTasks().add(task);
         }
     }
 
-    public synchronized boolean sendBatch() {
+    public boolean sendBatch() {
+        synchronized (this.batchLock) {
+            return sendBatch0();
+        }
+    }
+
+    private boolean sendBatch0() {
         try {
             if (!getGlobalTasks().isEmpty()) {
                 if (this.connection.getAutoCommit()) {
@@ -428,10 +448,10 @@ public class SQLManager implements AbstractDB {
                         Entry<Plot, Queue<UniqueStatement>> entry = iterator.next();
                         Queue<UniqueStatement> tasks = entry.getValue();
                         if (tasks.isEmpty()) {
-                            iterator.remove();
+                            this.plotTasks.computeIfPresent(entry.getKey(), (k, q) -> q.isEmpty() ? null : q);
                             continue;
                         }
-                        task = tasks.remove();
+                        task = tasks.poll();
                         count++;
                         if (task != null) {
                             if (task.method == null || !task.method.equals(method)
@@ -479,11 +499,12 @@ public class SQLManager implements AbstractDB {
                 for (Entry<UUID, Queue<UniqueStatement>> entry : this.playerTasks.entrySet()) {
                     try {
                         UUID uuid = entry.getKey();
-                        if (this.playerTasks.get(uuid).isEmpty()) {
-                            this.playerTasks.remove(uuid);
+                        Queue<UniqueStatement> queue = entry.getValue();
+                        if (queue.isEmpty()) {
+                            this.playerTasks.computeIfPresent(uuid, (k, q) -> q.isEmpty() ? null : q);
                             continue;
                         }
-                        task = this.playerTasks.get(uuid).remove();
+                        task = queue.poll();
                         count++;
                         if (task != null) {
                             if (task.method == null || !task.method.equals(method)) {
@@ -525,11 +546,12 @@ public class SQLManager implements AbstractDB {
                         .entrySet()) {
                     try {
                         PlotCluster cluster = entry.getKey();
-                        if (this.clusterTasks.get(cluster).isEmpty()) {
-                            this.clusterTasks.remove(cluster);
+                        Queue<UniqueStatement> queue = entry.getValue();
+                        if (queue.isEmpty()) {
+                            this.clusterTasks.computeIfPresent(cluster, (k, q) -> q.isEmpty() ? null : q);
                             continue;
                         }
-                        task = this.clusterTasks.get(cluster).remove();
+                        task = queue.poll();
                         count++;
                         if (task != null) {
                             if (task.method == null || !task.method.equals(method)) {
@@ -567,11 +589,11 @@ public class SQLManager implements AbstractDB {
                     this.connection.setAutoCommit(true);
                 }
             }
-            if (!this.clusterTasks.isEmpty()) {
-                this.clusterTasks.clear();
+            for (Plot key : this.plotTasks.keySet()) {
+                this.plotTasks.computeIfPresent(key, (k, q) -> q.isEmpty() ? null : q);
             }
-            if (!this.plotTasks.isEmpty()) {
-                this.plotTasks.clear();
+            for (PlotCluster key : this.clusterTasks.keySet()) {
+                this.clusterTasks.computeIfPresent(key, (k, q) -> q.isEmpty() ? null : q);
             }
         } catch (Throwable e) {
             LOGGER.error("============ DATABASE ERROR ============");

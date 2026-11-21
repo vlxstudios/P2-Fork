@@ -535,6 +535,7 @@ public class Plot {
      */
     public void setOwnerAbs(final @Nullable UUID owner) {
         this.owner = owner;
+        PlotArea.invalidateOwnerIndex();
     }
 
     /**

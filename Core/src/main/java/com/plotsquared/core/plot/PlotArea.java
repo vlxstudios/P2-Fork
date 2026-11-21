@@ -105,6 +105,39 @@ public abstract class PlotArea implements ComponentLike {
     }
 
     protected final ConcurrentHashMap<PlotId, Plot> plots = new ConcurrentHashMap<>();
+    // VoidLight: lazily rebuilt owner -> plots index (invalidated globally on any ownership/plot-map change)
+    private static final java.util.concurrent.atomic.AtomicLong OWNERSHIP_VERSION = new java.util.concurrent.atomic.AtomicLong();
+    private volatile OwnerIndex ownerIndex;
+
+    private record OwnerIndex(long version, Map<UUID, List<Plot>> byOwner) {
+    }
+
+    public static void invalidateOwnerIndex() {
+        OWNERSHIP_VERSION.incrementAndGet();
+    }
+
+    private Map<UUID, List<Plot>> ownerIndex() {
+        final long version = OWNERSHIP_VERSION.get();
+        OwnerIndex index = this.ownerIndex;
+        if (index != null && index.version() == version) {
+            return index.byOwner();
+        }
+        synchronized (this.plots) {
+            index = this.ownerIndex;
+            if (index != null && index.version() == version) {
+                return index.byOwner();
+            }
+            final Map<UUID, List<Plot>> byOwner = new java.util.HashMap<>();
+            for (final Plot plot : this.plots.values()) {
+                final UUID owner = plot.getOwnerAbs();
+                if (owner != null) {
+                    byOwner.computeIfAbsent(owner, k -> new java.util.ArrayList<>(4)).add(plot);
+                }
+            }
+            this.ownerIndex = new OwnerIndex(version, byOwner);
+            return byOwner;
+        }
+    }
     @NonNull
     private final String worldName;
     private final String id;
@@ -700,13 +733,8 @@ public abstract class PlotArea implements ComponentLike {
         if (uuid == null) {
             return Collections.emptySet();
         }
-        final HashSet<Plot> myPlots = new HashSet<>();
-        forEachPlotAbs(value -> {
-            if (uuid.equals(value.getOwnerAbs())) {
-                myPlots.add(value);
-            }
-        });
-        return myPlots;
+        final List<Plot> owned = ownerIndex().get(uuid);
+        return owned == null ? new HashSet<>() : new HashSet<>(owned);
     }
 
     public @NonNull Set<Plot> getPlots(final @NonNull UUID uuid) {
@@ -724,10 +752,27 @@ public abstract class PlotArea implements ComponentLike {
     }
 
     public int getPlotCount(final @NonNull UUID uuid) {
-        if (!Settings.Done.COUNTS_TOWARDS_LIMIT) {
-            return (int) getPlotsAbs(uuid).stream().filter(plot -> !DoneFlag.isDone(plot)).count();
+        final List<Plot> owned = ownerIndex().get(uuid);
+        if (owned == null) {
+            return 0;
         }
-        return getPlotsAbs(uuid).size();
+        if (!Settings.Done.COUNTS_TOWARDS_LIMIT) {
+            int count = 0;
+            for (final Plot plot : owned) {
+                if (!DoneFlag.isDone(plot)) {
+                    count++;
+                }
+            }
+            return count;
+        }
+        return owned.size();
+    }
+
+    /**
+     * VoidLight: cheap check whether the given UUID is the absolute owner of any plot in this area.
+     */
+    public boolean hasOwnedPlotAbs(final @NonNull UUID uuid) {
+        return ownerIndex().containsKey(uuid);
     }
 
     /**
@@ -891,6 +936,7 @@ public abstract class PlotArea implements ComponentLike {
                 metaDataAccess.set(plot);
             }
         }
+        invalidateOwnerIndex();
         return this.plots.put(plot.getId(), plot) == null;
     }
 
@@ -927,6 +973,7 @@ public abstract class PlotArea implements ComponentLike {
 
     public boolean addPlotIfAbsent(final @NonNull Plot plot) {
         if (this.plots.putIfAbsent(plot.getId(), plot) == null) {
+            invalidateOwnerIndex();
             for (PlotPlayer<?> pp : plot.getPlayersInPlot()) {
                 try (final MetaDataAccess<Plot> metaDataAccess = pp.accessTemporaryMetaData(
                         PlayerMetaDataKeys.TEMPORARY_LAST_PLOT)) {
@@ -939,6 +986,7 @@ public abstract class PlotArea implements ComponentLike {
     }
 
     public boolean addPlotAbs(final @NonNull Plot plot) {
+        invalidateOwnerIndex();
         return this.plots.put(plot.getId(), plot) == null;
     }
 
@@ -1049,6 +1097,7 @@ public abstract class PlotArea implements ComponentLike {
     }
 
     public boolean removePlot(final @NonNull PlotId id) {
+        invalidateOwnerIndex();
         return this.plots.remove(id) != null;
     }
 

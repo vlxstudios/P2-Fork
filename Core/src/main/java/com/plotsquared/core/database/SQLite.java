@@ -67,6 +67,16 @@ public class SQLite extends Database {
         }
         Class.forName("org.sqlite.JDBC");
         this.connection = DriverManager.getConnection("jdbc:sqlite:" + this.dbLocation);
+        // VoidLight: WAL + NORMAL sync -> commits no longer fsync the whole DB file on every write
+        try (java.sql.Statement pragma = this.connection.createStatement()) {
+            pragma.execute("PRAGMA journal_mode=WAL");
+            pragma.execute("PRAGMA synchronous=NORMAL");
+            pragma.execute("PRAGMA temp_store=MEMORY");
+            pragma.execute("PRAGMA cache_size=-16000");
+            pragma.execute("PRAGMA busy_timeout=5000");
+        } catch (SQLException e) {
+            LOGGER.warn("Could not apply SQLite performance pragmas", e);
+        }
         return this.connection;
     }
 
@@ -114,6 +124,16 @@ public class SQLite extends Database {
     public Connection forceConnection() throws SQLException, ClassNotFoundException {
         Class.forName("org.sqlite.JDBC");
         this.connection = DriverManager.getConnection("jdbc:sqlite:" + this.dbLocation);
+        // VoidLight: WAL + NORMAL sync -> commits no longer fsync the whole DB file on every write
+        try (java.sql.Statement pragma = this.connection.createStatement()) {
+            pragma.execute("PRAGMA journal_mode=WAL");
+            pragma.execute("PRAGMA synchronous=NORMAL");
+            pragma.execute("PRAGMA temp_store=MEMORY");
+            pragma.execute("PRAGMA cache_size=-16000");
+            pragma.execute("PRAGMA busy_timeout=5000");
+        } catch (SQLException e) {
+            LOGGER.warn("Could not apply SQLite performance pragmas", e);
+        }
         return this.connection;
     }
 
