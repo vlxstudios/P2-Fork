@@ -13,7 +13,7 @@ log4j = "2.19.0"
 
 # Plugins
 worldedit = "7.2.20"
-fawe = "2.16.2"
+fawe = "2.16.3"
 placeholderapi = "2.12.3"
 luckperms = "5.5"
 essentialsx = "2.21.2"
@@ -34,7 +34,7 @@ serverlib = "2.3.7"
 # Gradle plugins
 shadow = "9.6.1"
 grgit = "4.1.1"
-spotless = "8.11.0"
+spotless = "8.12.0"
 publish = "0.37.0"
 runPaper = "3.1.0"
 
